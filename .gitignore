@@ -40,3 +40,6 @@ node_modules/
 # no .json extension and is unaffected.)
 /*.sol
 /*.json
+
+__pycache__/
+*.pyc
