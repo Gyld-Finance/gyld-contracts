@@ -27,6 +27,7 @@ import {SanctionsOracleMirror} from "../SanctionsOracleMirror.sol";
 import {GasGriefingOracle} from "./SanctionsOracleMirror.t.sol";
 import {MockUSDC} from "./MockUSDC.sol";
 import {GyldTestUSD} from "./GyldTestUSD.sol";
+import {BscKmsNavSeedScenarios} from "./BscKmsNavSeed.t.sol";
 
 /// @dev External wrapper around the library.
 ///
@@ -74,6 +75,25 @@ contract GuardsHarness {
 
     function requireIsinVacant(address factory, string memory isin) external view {
         DeployGuards.requireIsinVacant(factory, isin);
+    }
+
+    function requireFirstNavNearMarket(string memory tag, string memory isin, uint256 seed8, uint256 market8)
+        external
+        pure
+    {
+        DeployGuards.requireFirstNavNearMarket(tag, isin, seed8, market8);
+    }
+
+    function requireFreshFirstNavReference(string memory tag, uint256 asOf, uint256 nowSecs) external pure {
+        DeployGuards.requireFreshFirstNavReference(tag, asOf, nowSecs);
+    }
+
+    function parseFirstNavInput(string memory tag, string memory key, string memory raw, uint256 maxDigits)
+        external
+        pure
+        returns (uint256)
+    {
+        return DeployGuards.parseFirstNavInput(tag, key, raw, maxDigits);
     }
 }
 
@@ -400,6 +420,87 @@ contract DeployGuardsTest is ScriptRevertAsserts {
         );
     }
 
+    // ── requireFirstNavNearMarket (GLD-637) ───────────────────────────────────
+
+    /// Market 90_000_000 (a $0.90 NAV): 2 % is exactly 1_800_000 either side, inclusive.
+    function test_requireFirstNavNearMarket_acceptsTheInclusiveTwoPercentBand() public view {
+        harness.requireFirstNavNearMarket("KO", "US191216DP21", 90_000_000, 90_000_000);
+        harness.requireFirstNavNearMarket("KO", "US191216DP21", 88_200_000, 90_000_000);
+        harness.requireFirstNavNearMarket("KO", "US191216DP21", 91_800_000, 90_000_000);
+    }
+
+    function test_requireFirstNavNearMarket_refusesOneEightDpUnitOutsideEitherSide() public view {
+        _expectOutsideBand(88_199_999, 90_000_000);
+        _expectOutsideBand(91_800_001, 90_000_000);
+    }
+
+    /// The KO shape: a par seed against a market 10 % below par.
+    function test_requireFirstNavNearMarket_refusesAParSeedAgainstAMarketBelowPar() public view {
+        _expectOutsideBand(100_000_000, 90_000_000);
+    }
+
+    /// Against market 100_000_000, seed 102_040_000 is 2.04 % of market but 1.9992 % of the seed:
+    /// only a market denominator refuses it.
+    function test_requireFirstNavNearMarket_measuresAgainstMarketNotSeed() public view {
+        harness.requireFirstNavNearMarket("C", "US172967LD18", 102_000_000, 100_000_000);
+        _expectOutsideBand(102_040_000, 100_000_000);
+        _expectOutsideBand(97_959_999, 100_000_000);
+    }
+
+    function test_requireFirstNavNearMarket_refusesZeroAndMisScaledValues() public view {
+        _expectOutsideBand(0, 90_000_000);
+        _expectOutsideBand(90_000_000, 0);
+        _expectOutsideBand(DeployGuards.NAV_8DP_INPUT_CEILING + 1, DeployGuards.NAV_8DP_INPUT_CEILING + 1);
+    }
+
+    function test_requireFirstNavNearMarket_isExactAtTheCeilingWithoutOverflow() public view {
+        uint256 top = DeployGuards.NAV_8DP_INPUT_CEILING;
+        harness.requireFirstNavNearMarket("KO", "US191216DP21", top, top);
+        _expectOutsideBand(top - top / 50 - 1, top);
+    }
+
+    function test_requireFreshFirstNavReference_isInclusiveAtTheQuoteAgeAndRefusesTheFuture() public view {
+        uint256 nowSecs = 1_750_000_000;
+        harness.requireFreshFirstNavReference("KO", nowSecs, nowSecs);
+        harness.requireFreshFirstNavReference("KO", nowSecs - 1800, nowSecs);
+        _expectNavRevert(
+            abi.encodeCall(GuardsHarness.requireFreshFirstNavReference, ("KO", nowSecs - 1801, nowSecs)),
+            abi.encodeWithSelector(DeployGuards.FirstNavReferenceStale.selector, "KO", nowSecs - 1801, nowSecs)
+        );
+        _expectNavRevert(
+            abi.encodeCall(GuardsHarness.requireFreshFirstNavReference, ("KO", nowSecs + 1, nowSecs)),
+            abi.encodeWithSelector(DeployGuards.FirstNavReferenceFromTheFuture.selector, "KO", nowSecs + 1, nowSecs)
+        );
+    }
+
+    function test_parseFirstNavInput_isStrictDecimal() public view {
+        assertEq(harness.parseFirstNavInput("KO", "K", "90000000", 16), 90_000_000);
+        string[7] memory bad = ["", "0", "0x10", "1_0", " 10", "1.5", "-5"];
+        for (uint256 i; i < bad.length; ++i) {
+            bytes memory want = bytes(bad[i]).length == 0
+                ? abi.encodeWithSelector(DeployGuards.FirstNavInputMissing.selector, "KO", "K")
+                : abi.encodeWithSelector(DeployGuards.FirstNavInputInvalid.selector, "KO", "K", bad[i]);
+            _expectNavRevert(abi.encodeCall(GuardsHarness.parseFirstNavInput, ("KO", "K", bad[i], 16)), want);
+        }
+        _expectNavRevert(
+            abi.encodeCall(GuardsHarness.parseFirstNavInput, ("KO", "K", "12345678901234567", 16)),
+            abi.encodeWithSelector(DeployGuards.FirstNavInputInvalid.selector, "KO", "K", "12345678901234567")
+        );
+    }
+
+    function _expectOutsideBand(uint256 seed8, uint256 market8) internal view {
+        _expectNavRevert(
+            abi.encodeCall(GuardsHarness.requireFirstNavNearMarket, ("KO", "US191216DP21", seed8, market8)),
+            abi.encodeWithSelector(DeployGuards.FirstNavOutsideBand.selector, "KO", "US191216DP21", seed8, market8)
+        );
+    }
+
+    function _expectNavRevert(bytes memory call_, bytes memory expected) internal view {
+        (bool ok, bytes memory ret) = address(harness).staticcall(call_);
+        assertFalse(ok, "expected the first-NAV guard to revert");
+        assertEq(ret, expected, "wrong first-NAV refusal");
+    }
+
     /// {_expectGuardRevert}'s shape for the ISIN guards: same substring match on the REASON,
     /// over an arbitrary encoded call because these two guards take different arguments.
     function _expectIsinRevert(bytes memory call_, string memory needle) internal view {
@@ -612,6 +713,9 @@ contract DeployScriptsTest is ScriptRevertAsserts {
         _run(this.reject_navFeed_unsetForwarderOwnerOnProd);
         _run(this.reject_navFeed_unsetGuardianOnProd);
         _run(this.reject_navFeed_guardianIsTheOperator);
+
+        // ── BscKmsStack run C: first-NAV preflight (GLD-637) ──────────────────
+        new BscKmsNavSeedScenarios().runAll();
     }
 
     // ══════════════════════════════════════════════════════════════════════════
