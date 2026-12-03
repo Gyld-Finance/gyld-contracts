@@ -65,7 +65,6 @@ CHAIN=katana-testnet
 set -a; . script-evm/chains/$CHAIN.env; . script-evm/kms-roles.env; set +a
 export AWS_REGION=eu-west-2
 export DEPLOY_SALT_TAG=kms1          # fresh CREATE2 addresses; v1 used the same bytecode
-export NAV_ANSWER_8DP=100000000       # $1.00 — must sit inside the feeds' $0.30–$2.00 range
 export SANCTIONS_PROBE_FLAGGED=0x098B716B8Aaf21512996dC57EB0615e2383E2f96  # re-check: on the CURRENT SDN list
 F="script-evm/KmsStack.s.sol:KmsStack"
 OPTS="--rpc-url $RPC_URL --aws --slow $GAS_OPTS"   # no --broadcast: dry run
@@ -73,6 +72,25 @@ OPTS="--rpc-url $RPC_URL --aws --slow $GAS_OPTS"   # no --broadcast: dry run
 
 Every `KmsStack` run refuses a chain whose id is not `CHAIN_ID`, and `verify` checks the
 timelock delay, cash token and the token's own `decimals()` against the chain file.
+
+First NAV, per series. Run C refuses to seed a feed more than 2% off that series' market NAV
+(`|seed − market| × 10 000 ≤ market × 200`, exact, inclusive, 8 dp), so every series gets its
+own fresh market reference. There is no shared or par default, and `NAV_ANSWER_8DP` is refused
+if still set. The read-only producer asks the gateway operator API for each series' mid NAV
+(`GET /api/v1/admin/instruments/<uuid>/nav` → `current.nav`, `current.price_as_of`), checks the
+response is for that instrument and CUSIP and at most 1,800 s old, and prints the exports:
+
+```bash
+export NAV_GATEWAY_URL=https://<gateway> NAV_GATEWAY_TOKEN=<operator bearer token>
+export NAV_INSTRUMENT_ID_CAT=<uuid> NAV_INSTRUMENT_ID_C=<uuid> NAV_INSTRUMENT_ID_KO=<uuid>
+eval "$(script-evm/prepare-nav-seeds.py)"   # NAV_MARKET_{ISIN,8DP,AS_OF}_{CAT,C,KO}; no output on any problem
+# optional per-series override, still held to the 2% band: export NAV_SEED_8DP_KO=<8dp>
+```
+
+If the gateway has no fresh NAV for a series, stop and wait. Do not substitute a fixed price.
+The reference ages while approvals are pending: if run C reports `FirstNavReferenceStale`,
+re-run the producer. Runs A and B are separate transactions and are not rolled back by a later
+run C refusal; a refused run C has sent nothing.
 
 The probe must be flagged **today** — check it against Chainalysis on Ethereum
 (`cast call 0x40C57923924B5c5c5455c48D93317139ADDaC8fb 'isSanctioned(address)(bool)' $SANCTIONS_PROBE_FLAGGED --rpc-url <eth rpc>` → `true`).

@@ -31,13 +31,19 @@ import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/Messa
 ///   runC()   --sender KMS_DEPLOYER   after the delay: governance executes, NAV owner pushes,
 ///                                    DeployAtomicSettlement (CASH_TOKEN), swap whitelisted; no
 ///                                    inventory (the platform's fund-inventory route mints it).
-///                                    Every step skips what is done: re-run to finish a partial C
+///                                    Every step skips what is done: re-run to finish a partial C.
+///                                    The first NAV of every unpriced feed is preflighted against
+///                                    a fresh per-series market NAV before anything executes
+///                                    (GLD-637); a seed over 2 % off market refuses the whole run
 ///   verify() any sender              reads every role holder back; reverts on drift
 ///
 /// Env: script-evm/chains/<chain>.env (CHAIN_ID, CASH_TOKEN, CASH_DECIMALS,
 /// TIMELOCK_DELAY_SECONDS), script-evm/kms-roles.env (KMS_*), KMS_GOVERNANCE_SIG (from
-/// check-kms-addresses.sh), SANCTIONS_PROBE_FLAGGED, NAV_ANSWER_8DP, DEPLOY_SALT_TAG; then EVM_FACTORY_ADDRESS + EVM_ISSUANCE_MANAGER (printed by runA) and
-/// EVM_ATOMIC_SWAP_ADDRESS (printed by runC).
+/// check-kms-addresses.sh), SANCTIONS_PROBE_FLAGGED, DEPLOY_SALT_TAG; then EVM_FACTORY_ADDRESS + EVM_ISSUANCE_MANAGER (printed by runA) and
+/// EVM_ATOMIC_SWAP_ADDRESS (printed by runC). Run C also needs, per series <TAG> in CAT, C, KO
+/// (script-evm/prepare-nav-seeds.py prints them): NAV_MARKET_ISIN_<TAG>, NAV_MARKET_8DP_<TAG>,
+/// NAV_MARKET_AS_OF_<TAG>; NAV_SEED_8DP_<TAG> optionally overrides the seed (default: the market
+/// NAV). The retired shared NAV_ANSWER_8DP is refused when set.
 contract KmsStack is Script {
     uint256 internal constant MAX_QUOTE_DEVIATION_BPS = 200;
     uint256 internal constant MAX_NAV_AGE_SECS = 86_400;
@@ -47,6 +53,7 @@ contract KmsStack is Script {
     bytes32 internal constant PROOF_TAG = keccak256("GLD-807.kms-governance-proof");
 
     error GovernanceProofInvalid(address recovered);
+    error SharedNavAnswerRetired();
 
     struct Roles {
         address deployer;
@@ -142,14 +149,27 @@ contract KmsStack is Script {
     function runC() external {
         Roles memory r = _roles();
         _requireSender(r.deployer);
-        int256 nav = int256(vm.envUint("NAV_ANSWER_8DP"));
+        if (bytes(vm.envOr("NAV_ANSWER_8DP", string(""))).length != 0) revert SharedNavAnswerRetired();
         TokenFactory f = _factory();
         IssuanceManager im = IssuanceManager(vm.envAddress("EVM_ISSUANCE_MANAGER"));
         address pending = f.pendingOwner(); // zero once Phase 2 has executed
         TimelockController tl = TimelockController(payable(pending != address(0) ? pending : f.owner()));
         (address[] memory targets, uint256[] memory values, bytes[] memory payloads) = _phase2(f, r);
         bytes32 id = tl.hashOperationBatch(targets, values, payloads, bytes32(0), PHASE2_SALT);
-        if (!tl.isOperationDone(id)) {
+        bool batchDone = tl.isOperationDone(id);
+
+        address[N_SERIES] memory tokens;
+        bool[N_SERIES] memory unpriced;
+        for (uint256 i; i < N_SERIES; ++i) {
+            unpriced[i] = true;
+            if (batchDone) {
+                tokens[i] = f.tokenByIsin(_bond(i).isin);
+                unpriced[i] = !_priced(KaleidoscopeNAVFeed(f.navFeedOf(tokens[i])));
+            }
+        }
+        int256[N_SERIES] memory firstNav = _preflightFirstNav(unpriced);
+
+        if (!batchDone) {
             if (!tl.isOperationReady(id)) {
                 uint256 at = tl.getTimestamp(id);
                 require(at != 0, "KmsStack: Phase 2 is not scheduled (run B)");
@@ -159,14 +179,17 @@ contract KmsStack is Script {
             tl.executeBatch(targets, values, payloads, bytes32(0), PHASE2_SALT);
         }
 
-        address[N_SERIES] memory tokens;
         string memory series;
-        vm.startBroadcast(r.navOwner); // first NAV push: registerSeries refuses an unpriced feed
         for (uint256 i; i < N_SERIES; ++i) {
             tokens[i] = f.tokenByIsin(_bond(i).isin);
-            KaleidoscopeNAVFeed feed = KaleidoscopeNAVFeed(f.navFeedOf(tokens[i]));
-            if (!_priced(feed)) feed.updateAnswer(nav);
             series = string.concat(series, i == 0 ? "" : ",", vm.toString(tokens[i]));
+            if (unpriced[i]) {
+                _requireInFeedRange(_bond(i).tag, KaleidoscopeNAVFeed(f.navFeedOf(tokens[i])), firstNav[i]);
+            }
+        }
+        vm.startBroadcast(r.navOwner); // first NAV push: registerSeries refuses an unpriced feed
+        for (uint256 i; i < N_SERIES; ++i) {
+            if (unpriced[i]) KaleidoscopeNAVFeed(f.navFeedOf(tokens[i])).updateAnswer(firstNav[i]);
         }
         vm.stopBroadcast();
 
@@ -407,8 +430,53 @@ contract KmsStack is Script {
     function _priced(KaleidoscopeNAVFeed feed) internal view returns (bool) {
         try feed.latestRoundData() returns (uint80, int256, uint256, uint256 updatedAt, uint80) {
             return updatedAt != 0;
-        } catch {
-            return false;
+        } catch (bytes memory err) {
+            if (bytes4(err) == KaleidoscopeNAVFeed.NoPriceSet.selector) return false;
+            assembly {
+                revert(add(err, 32), mload(err))
+            }
+        }
+    }
+
+    function _nowSecs() internal view virtual returns (uint256) {
+        return vm.unixTime() / 1000;
+    }
+
+    /// Validates every series in `need` and returns the answers to write, before run C executes
+    /// the batch or sends any transaction: one bad series refuses the whole run, so no feed is
+    /// ever seeded from a partly checked batch. The market reference is a fresh, same-series
+    /// per-series NAV; the seed is that NAV unless NAV_SEED_8DP_<TAG> overrides it, and an
+    /// override must still sit within the deploy band of the market.
+    function _preflightFirstNav(bool[N_SERIES] memory need) internal view returns (int256[N_SERIES] memory answers) {
+        uint256 nowSecs = _nowSecs();
+        for (uint256 i; i < N_SERIES; ++i) {
+            if (!need[i]) continue;
+            Bond memory b = _bond(i);
+            string memory isinKey = string.concat("NAV_MARKET_ISIN_", b.tag);
+            string memory gotIsin = vm.envOr(isinKey, string(""));
+            if (bytes(gotIsin).length == 0) revert DeployGuards.FirstNavInputMissing(b.tag, isinKey);
+            if (keccak256(bytes(gotIsin)) != keccak256(bytes(b.isin))) {
+                revert DeployGuards.FirstNavReferenceIdentity(b.tag, b.isin, gotIsin);
+            }
+            string memory asOfKey = string.concat("NAV_MARKET_AS_OF_", b.tag);
+            uint256 asOf = DeployGuards.parseFirstNavInput(b.tag, asOfKey, vm.envOr(asOfKey, string("")), 12);
+            DeployGuards.requireFreshFirstNavReference(b.tag, asOf, nowSecs);
+            string memory marketKey = string.concat("NAV_MARKET_8DP_", b.tag);
+            uint256 market8 = DeployGuards.parseFirstNavInput(b.tag, marketKey, vm.envOr(marketKey, string("")), 16);
+            string memory seedKey = string.concat("NAV_SEED_8DP_", b.tag);
+            string memory seedRaw = vm.envOr(seedKey, string(""));
+            uint256 seed8 =
+                bytes(seedRaw).length == 0 ? market8 : DeployGuards.parseFirstNavInput(b.tag, seedKey, seedRaw, 16);
+            DeployGuards.requireFirstNavNearMarket(b.tag, b.isin, seed8, market8);
+            answers[i] = int256(seed8);
+        }
+    }
+
+    function _requireInFeedRange(string memory tag, KaleidoscopeNAVFeed feed, int256 answer) internal view {
+        uint256 lo = feed.minAnswer();
+        uint256 hi = feed.maxAnswer();
+        if (answer < int256(lo) || answer > int256(hi)) {
+            revert DeployGuards.FirstNavOutsideFeedRange(tag, uint256(answer), lo, hi);
         }
     }
 

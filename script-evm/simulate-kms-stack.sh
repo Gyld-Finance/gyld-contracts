@@ -2,15 +2,32 @@
 # Rehearse the GLD-807 fresh KMS deploy on an Anvil fork of <chain> (script-evm/chains/<chain>.env):
 # signers are impersonated, nothing reaches the chain. Step 0 (KMS address check) is real: AWS
 # creds, eu-west-2.
-#   NAV_ANSWER_8DP=100000000 SANCTIONS_PROBE_FLAGGED=0x... script-evm/simulate-kms-stack.sh <chain>
+# Run C's first NAV is checked against a fresh per-series market NAV (GLD-637): produce the
+# NAV_MARKET_* inputs first, read-only, then rehearse.
+#   eval "$(script-evm/prepare-nav-seeds.py)"
+#   SANCTIONS_PROBE_FLAGGED=0x... script-evm/simulate-kms-stack.sh <chain>
+#   script-evm/simulate-kms-stack.sh --self-test   # offline: producer tests + in-process Forge guard tests
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [ "${1:-}" = "--self-test" ]; then
+  python3 -m unittest discover -s script-evm -p test_prepare_nav_seeds.py
+  forge test --match-contract DeployGuardsTest --match-test FirstNav
+  forge test --match-test test_deployScripts_rejectTheLiveIncidentConfiguration
+  echo "SELF-TEST GREEN"
+  exit 0
+fi
 CHAIN_ENV="script-evm/chains/${1:?usage: simulate-kms-stack.sh <chain> (a script-evm/chains/<chain>.env)}.env"
 [ -f "$CHAIN_ENV" ] || { echo "ERROR: no $CHAIN_ENV" >&2; exit 1; }
-: "${NAV_ANSWER_8DP:?set NAV_ANSWER_8DP (8dp, inside the feed range 3e7..2e8)}"
+for tag in CAT C KO; do
+  for k in NAV_MARKET_ISIN NAV_MARKET_8DP NAV_MARKET_AS_OF; do
+    v="${k}_$tag"
+    : "${!v:?set $v - script-evm/prepare-nav-seeds.py prints it}"
+  done
+done
 : "${SANCTIONS_PROBE_FLAGGED:?set SANCTIONS_PROBE_FLAGGED (an address on the current SDN list)}"
 set -a; . "$CHAIN_ENV"; . script-evm/kms-roles.env; set +a
-export DEPLOY_SALT_TAG="${DEPLOY_SALT_TAG:-kms1}" NAV_ANSWER_8DP SANCTIONS_PROBE_FLAGGED
+unset NAV_ANSWER_8DP
+export DEPLOY_SALT_TAG="${DEPLOY_SALT_TAG:-kms1}" SANCTIONS_PROBE_FLAGGED
 PORT="${PORT:-8548}" RPC="http://127.0.0.1:$PORT"
 SOL=script-evm/KmsStack.s.sol:KmsStack
 WORK="$(mktemp -d)"
@@ -49,6 +66,13 @@ fi
 grep -q "Phase 2 executable in" "$WORK/early.log" || { tail -20 "$WORK/early.log"; die "runC: wrong early failure"; }
 cast rpc evm_increaseTime "$TIMELOCK_DELAY_SECONDS" --rpc-url "$RPC" >/dev/null
 cast rpc evm_mine --rpc-url "$RPC" >/dev/null
+
+# A first NAV more than 2 % off the series' market NAV must refuse the whole run C before the
+# batch executes or any feed is written.
+NAV_SEED_8DP_KO=$((NAV_MARKET_8DP_KO * 11 / 10)) forge script $SOL --sig 'runC()' --sender "$KMS_DEPLOYER" --rpc-url "$RPC" \
+  >"$WORK/offband.log" 2>&1 && die "runC accepted a KO seed 10% off its market NAV"
+grep -q FirstNavOutsideBand "$WORK/offband.log" || { tail -20 "$WORK/offband.log"; die "runC: wrong failure on an off-band seed"; }
+echo "==> runC refuses a first NAV outside 2% of the series' market NAV"
 
 # A run C that stopped right after the swap proxy: replay its dry-run journal up to the proxy
 # CREATE2, then run C must refuse (naming the missing step) and whitelist/mint nothing.

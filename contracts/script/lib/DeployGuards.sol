@@ -345,6 +345,70 @@ library DeployGuards {
         }
     }
 
+    // ── First NAV seed (GLD-637) ──────────────────────────────────────────────
+    /// Widest distance, in basis points of the MARKET NAV, a deploy may seed a feed from. The
+    /// feed's own 10 % breaker bounds every LATER push against the previous answer, so a first
+    /// answer more than ~10 % off market can never be walked back by a self-publish: the
+    /// breaker refuses the move, and because it refuses, the gap never closes. Deploy-only
+    /// rule; it is not `MAX_PRICE_DEVIATION_BPS` and not a swap quote tolerance.
+    uint256 internal constant FIRST_NAV_MAX_DEVIATION_BPS = 200;
+    /// Oldest market reference a first-NAV preflight accepts (the gateway's 1,800 s quote age).
+    uint256 internal constant FIRST_NAV_MAX_REFERENCE_AGE_SECS = 1800;
+    /// 8-dp upper bound on any NAV input (1e7 per $1 face): keeps every product below far
+    /// from overflow and refuses a mis-scaled value before it is compared.
+    uint256 internal constant NAV_8DP_INPUT_CEILING = 1e15;
+
+    error FirstNavInputMissing(string tag, string key);
+    error FirstNavInputInvalid(string tag, string key, string value);
+    error FirstNavReferenceIdentity(string tag, string expectedIsin, string gotIsin);
+    error FirstNavReferenceStale(string tag, uint256 asOf, uint256 nowSecs);
+    error FirstNavReferenceFromTheFuture(string tag, uint256 asOf, uint256 nowSecs);
+    error FirstNavOutsideBand(string tag, string isin, uint256 seed8, uint256 market8);
+    error FirstNavOutsideFeedRange(string tag, uint256 seed8, uint256 minAnswer, uint256 maxAnswer);
+
+    /// @notice Parse an env-supplied unsigned decimal strictly: 1..`maxDigits` ASCII digits,
+    ///         nothing else, non-zero.
+    /// @dev    `vm.parseUint` accepts hex, underscores and whitespace and reverts without the
+    ///         series; a typo'd seed must name the tag and key it came from.
+    function parseFirstNavInput(string memory tag, string memory key, string memory raw, uint256 maxDigits)
+        internal
+        pure
+        returns (uint256 value)
+    {
+        bytes memory b = bytes(raw);
+        if (b.length == 0) revert FirstNavInputMissing(tag, key);
+        if (b.length > maxDigits) revert FirstNavInputInvalid(tag, key, raw);
+        for (uint256 i; i < b.length; ++i) {
+            if (b[i] < 0x30 || b[i] > 0x39) revert FirstNavInputInvalid(tag, key, raw);
+            value = value * 10 + (uint8(b[i]) - 0x30);
+        }
+        if (value == 0) revert FirstNavInputInvalid(tag, key, raw);
+    }
+
+    /// @notice The market reference must have been observed within the last
+    ///         {FIRST_NAV_MAX_REFERENCE_AGE_SECS} and not in the future.
+    function requireFreshFirstNavReference(string memory tag, uint256 asOf, uint256 nowSecs) internal pure {
+        if (asOf > nowSecs) revert FirstNavReferenceFromTheFuture(tag, asOf, nowSecs);
+        if (nowSecs - asOf > FIRST_NAV_MAX_REFERENCE_AGE_SECS) revert FirstNavReferenceStale(tag, asOf, nowSecs);
+    }
+
+    /// @notice A feed's first answer must sit within {FIRST_NAV_MAX_DEVIATION_BPS} of the
+    ///         market NAV, inclusive: `|seed - market| * 10_000 <= market * 200`.
+    /// @dev    Market, not seed, is the denominator, and the comparison is exact (no bps
+    ///         truncation). Both are 8-dp, positive and below {NAV_8DP_INPUT_CEILING}.
+    function requireFirstNavNearMarket(string memory tag, string memory isin, uint256 seed8, uint256 market8)
+        internal
+        pure
+    {
+        if (seed8 == 0 || market8 == 0 || seed8 > NAV_8DP_INPUT_CEILING || market8 > NAV_8DP_INPUT_CEILING) {
+            revert FirstNavOutsideBand(tag, isin, seed8, market8);
+        }
+        uint256 diff = seed8 > market8 ? seed8 - market8 : market8 - seed8;
+        if (diff * 10_000 > market8 * FIRST_NAV_MAX_DEVIATION_BPS) {
+            revert FirstNavOutsideBand(tag, isin, seed8, market8);
+        }
+    }
+
     /// @notice On production, `target` must be a deployed contract — not an EOA.
     /// @dev    Catches a sanctions "oracle" or forwarder owner that is silently a wallet.
     function requireProdContract(address target, string memory label) internal view {
