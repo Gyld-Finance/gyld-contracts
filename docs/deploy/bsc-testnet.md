@@ -73,7 +73,7 @@ run C refusal; a refused run C has sent nothing.
 
 The probe must be flagged **today** — check it against Chainalysis on Ethereum
 (`cast call 0x40C57923924B5c5c5455c48D93317139ADDaC8fb 'isSanctioned(address)(bool)' $SANCTIONS_PROBE_FLAGGED --rpc-url <eth rpc>` → `true`).
-The feeds are created with `minAnswer..maxAnswer = 1e7..2e8` ($0.10–$2.00); only the
+The feeds are created with `minAnswer..maxAnswer = 3e7..2e8` ($0.30–$2.00); only the
 timelock (`rangeGovernor`) can move it later, within $0.10–$5.00.
 
 ## Run it
