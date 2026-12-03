@@ -57,6 +57,8 @@ contract BscKmsNavSeedScenarios is ScriptRevertAsserts {
     address constant USER_WITHDRAWAL = address(0xA000D);
     address constant SDN_SUBJECT = address(0x5D4);
 
+    VmSafe.AccountAccess[] internal _lastLog;
+
     bytes32 constant PHASE2_SALT = keccak256("GLD-807.phase2");
 
     uint256 constant CAT = 0;
@@ -169,6 +171,12 @@ contract BscKmsNavSeedScenarios is ScriptRevertAsserts {
             err,
             abi.encodeWithSelector(DeployGuards.FirstNavOutsideBand.selector, "KO", ISIN_KO, 100_000_000, 90_000_000)
         );
+        (string memory tag, string memory isin, uint256 seed8, uint256 market8) = this.decodeBand(err);
+        emit log_named_string("refused series", tag);
+        emit log_named_string("refused isin", isin);
+        emit log_named_uint("refused seed (8dp)", seed8);
+        emit log_named_uint("refused market (8dp)", market8);
+        emit log_named_uint("NAV writes attempted", _callsWith(_lastLog, KaleidoscopeNAVFeed.updateAnswer.selector));
         assertFalse(timelock.isOperationDone(_phase2Id()), "the batch executed before the guard");
         assertEq(factory.tokenByIsin(ISIN_CAT), address(0), "a series was deployed before the guard");
     }
@@ -373,6 +381,7 @@ contract BscKmsNavSeedScenarios is ScriptRevertAsserts {
         bool ok;
         (ok, err) = address(stack).call(abi.encodeCall(BscKmsStack.runC, ()));
         VmSafe.AccountAccess[] memory log = vm.stopAndReturnStateDiff();
+        _lastLog = log;
         assertFalse(ok, "runC accepted the input");
         if (!batchMayRun) {
             assertEq(_callsTo(log, address(timelock), TimelockController.executeBatch.selector), 0, "batch executed");
@@ -413,8 +422,17 @@ contract BscKmsNavSeedScenarios is ScriptRevertAsserts {
         return stack.predictedSwap();
     }
 
-    function _assertFirstRound(uint256 i, int256 expected) internal view {
+    function decodeBand(bytes calldata err)
+        external
+        pure
+        returns (string memory tag, string memory isin, uint256 seed8, uint256 market8)
+    {
+        return abi.decode(err[4:], (string, string, uint256, uint256));
+    }
+
+    function _assertFirstRound(uint256 i, int256 expected) internal {
         (uint80 roundId, int256 answer,, uint256 updatedAt,) = _feed(i).latestRoundData();
+        emit log_named_int(string.concat("series ", vm.toString(i), " round 1 answer (8dp)"), answer);
         assertEq(answer, expected, "wrong first answer");
         assertEq(uint256(roundId), 1, "first answer must be round 1");
         assertTrue(updatedAt != 0, "unpriced");
