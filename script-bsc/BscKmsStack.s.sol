@@ -26,7 +26,7 @@ import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/Messa
 ///                                    with a live SDN probe, then DeployDevNet (delay 300 s)
 ///   runB()   --sender KMS_GOVERNANCE schedules ONE batch: factory accept + CAT/C/KO deployToken
 ///   runC()   --sender KMS_DEPLOYER   after the delay: governance executes, NAV owner pushes,
-///                                    DeployAtomicSettlement (USDT), whitelist + inventory.
+///                                    DeployAtomicSettlement (USDT), whitelist the swap.
 ///                                    Every step skips what is done: re-run to finish a partial C
 ///   verify() any sender              reads every role holder back; reverts on drift
 ///
@@ -41,7 +41,6 @@ contract BscKmsStack is Script {
     uint8 internal constant CASH_DECIMALS = 18;
     uint256 internal constant MAX_QUOTE_DEVIATION_BPS = 200;
     uint256 internal constant MAX_NAV_AGE_SECS = 86_400;
-    uint256 internal constant INVENTORY_PER_SERIES = 1_000e18;
     bytes32 internal constant PHASE2_SALT = keccak256("GLD-807.phase2");
     uint256 internal constant N_SERIES = 3;
     /// Step 0's proof that KMS_GOVERNANCE is a key we control (same tag as the rotation, PR #25).
@@ -138,7 +137,7 @@ contract BscKmsStack is Script {
         console.log("Phase 2 scheduled; executable after %d s", delay);
     }
 
-    // ══ Run C — execute, NAV, swap, inventory ════════════════════════════════
+    // ══ Run C — execute, NAV, swap, whitelist ════════════════════════════════
 
     function runC() external {
         Roles memory r = _roles();
@@ -192,7 +191,7 @@ contract BscKmsStack is Script {
             d.run(); // broadcasts as --sender (the deployer); admin ends at the timelock
             require(address(d.swap()) == swap, "BscKmsStack: swap landed off its predicted address");
         }
-        // Fail closed before any inventory moves: a swap deploy that stopped midway may still
+        // Fail closed before the whitelist call: a swap deploy that stopped midway may still
         // be administered by the deployer.
         _requireSwapComplete(r, GyldAtomicSwap(swap), tokens, address(tl));
 
@@ -200,11 +199,6 @@ contract BscKmsStack is Script {
             vm.broadcast(r.whitelistAdmin); // the deployer holds no WHITELIST_ADMIN_ROLE
             im.addToWhitelist(swap);
         }
-        vm.startBroadcast(r.subscriber);
-        for (uint256 i; i < N_SERIES; ++i) {
-            if (GyldBondToken(tokens[i]).balanceOf(swap) == 0) im.subscribe(tokens[i], swap, INVENTORY_PER_SERIES);
-        }
-        vm.stopBroadcast();
 
         console.log("=== run C done ===");
         _kv("EVM_ATOMIC_SWAP_ADDRESS", swap);
@@ -320,9 +314,8 @@ contract BscKmsStack is Script {
             )
         );
         _check(
-            w.registeredSeries(address(t)) && w.navForwarderOf(address(t)) == address(fw)
-                && t.balanceOf(address(w)) == INVENTORY_PER_SERIES,
-            string.concat(p, "registered on the swap; 1000 tokens inventory")
+            w.registeredSeries(address(t)) && w.navForwarderOf(address(t)) == address(fw),
+            string.concat(p, "registered on the swap, wired to its NAV forwarder")
         );
     }
 
@@ -397,7 +390,7 @@ contract BscKmsStack is Script {
                 string.concat(
                     "BscKmsStack: swap deploy stopped midway - missing ",
                     step,
-                    ". Finish the run C broadcast with --resume; nothing was whitelisted or minted"
+                    ". Finish the run C broadcast with --resume; nothing was whitelisted"
                 )
             );
         }

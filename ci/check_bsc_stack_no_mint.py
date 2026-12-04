@@ -21,7 +21,7 @@ graph is built from each `referencedDeclaration`; and then:
 
   1. nothing reachable from `runC()` is `IssuanceManager.subscribe` or a bond token
      `mint` (the two ways to put supply on the swap);
-  2. `runC()` still reaches `IssuanceManager.addToWhitelist` (the swap must stay a
+  2. `runC()` itself still calls `IssuanceManager.addToWhitelist` (the swap must stay a
      whitelisted recipient so the platform's funding route can deliver to it);
   3. nothing reachable from `verify()` reads a `balanceOf` (verify() checks wiring, not
      inventory: an unfunded, correctly wired swap must pass).
@@ -164,7 +164,7 @@ def main() -> int:
             "FAIL: runC contains a swap-inventory mint; expected deployment to leave issuance "
             f"to the platform ledger\n  reaches: {', '.join(minted)}"
         )
-    if not from_run_c & whitelist:
+    if not graph.calls[run_c_id] & whitelist:
         failures.append("FAIL: runC no longer whitelists the swap on IssuanceManager")
     reads = sorted({graph.label(f) for f in from_verify & balance_of})
     if reads:

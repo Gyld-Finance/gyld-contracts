@@ -24,7 +24,7 @@ exception — the timelock floor is **5 minutes** instead of 48 h
 | `KMS_DEPLOYER` | Broadcasts the deploy scripts; holds **no** role afterwards | 0.05 |
 | `KMS_GOVERNANCE` | Timelock sole proposer + canceller; mirror admin | 0.02 |
 | `KMS_NAV_FEED_OWNER` | Owner of the three NAV feeds (`updateAnswer`) | 0.02 |
-| `KMS_SUBSCRIBER` | IssuanceManager SUBSCRIBER (mint) | 0.02 |
+| `KMS_SUBSCRIBER` | IssuanceManager SUBSCRIBER (mint); used by the platform, never by these scripts | 0.02 |
 | `KMS_REDEEMER` | IssuanceManager REDEEMER (burn) | 0.01 |
 | `KMS_WHITELIST_ADMIN` | IssuanceManager WHITELIST_ADMIN | 0.01 |
 | `KMS_ISSUANCE_PAUSER` | IssuanceManager ISSUANCE_PAUSER | 0.005 |
@@ -37,8 +37,8 @@ exception — the timelock floor is **5 minutes** instead of 48 h
 | `KMS_USER_WITHDRAWAL` | None on-chain (gateway wallet) | 0.02 |
 
 The deploy itself costs ~0.0024 tBNB at 0.1 gwei (rehearsal: deployer 26 tx / 16.1 M gas,
-governance 2 tx / 7.2 M gas, NAV owner 3, subscriber 3, whitelist admin 1, sanctions
-owner 1); the floats above are ~10× for later operations.
+governance 2 tx / 7.2 M gas, NAV owner 3, whitelist admin 1, sanctions owner 1,
+subscriber 0); the floats above are ~10× for later operations.
 
 ## Inputs
 
@@ -83,10 +83,10 @@ AWS_KMS_KEY_IDS=$KMS_GOVERNANCE_KEY_ID $B --broadcast   # send
 
 # Wait >= 300 s (run C fails fast with the remaining seconds if run early).
 # Run C — governance executes, NAV owner pushes NAV, deployer DeployAtomicSettlement (USDT,
-# no takers, admin -> timelock), whitelist admin whitelists the swap, subscriber mints
-# 1,000 tokens of inventory per series into it.
+# no takers, admin -> timelock), whitelist admin whitelists the swap. No tokens are minted:
+# the swap starts with zero inventory, which the platform funds afterwards (see below).
 C="forge script $F --sig runC() --sender $KMS_DEPLOYER $OPTS"
-KEYS=$KMS_DEPLOYER_KEY_ID,$KMS_GOVERNANCE_KEY_ID,$KMS_NAV_FEED_OWNER_KEY_ID,$KMS_WHITELIST_ADMIN_KEY_ID,$KMS_SUBSCRIBER_KEY_ID
+KEYS=$KMS_DEPLOYER_KEY_ID,$KMS_GOVERNANCE_KEY_ID,$KMS_NAV_FEED_OWNER_KEY_ID,$KMS_WHITELIST_ADMIN_KEY_ID
 AWS_KMS_KEY_IDS=$KEYS $C               # dry run
 AWS_KMS_KEY_IDS=$KEYS $C --broadcast   # send
 export EVM_ATOMIC_SWAP_ADDRESS=<@@ line>
@@ -97,14 +97,31 @@ forge script $F --sig 'verify()' --rpc-url $RPC
 
 Interrupted mid-broadcast? Re-running run C finishes it — each step is skipped once on
 chain, and a finished C sends nothing — unless the swap deploy stopped midway: then run C
-stops with the missing step and whitelists/mints nothing; finish it with `--resume`. For
+stops with the missing step and whitelists nothing; finish it with `--resume`. For
 A or B, finish with the same command plus `--resume`.
 
 `verify` asserts: timelock `minDelay == 300`, governance sole proposer/canceller, executors
 open, deployer holds no role on the timelock, IssuanceManager, mirror, swap or tokens;
 factory owned by the timelock with nothing pending; `sanctionsList` is the mirror, which
 flags the probe and not the deployer; swap cash = USDT at 18 dp; every role on its KMS key;
-three series registered with NAV in range, feed owner = KMS NAV owner, 1,000 tokens of
-inventory each; swap whitelisted.
+three series registered on the swap with NAV in range, feed owner = KMS NAV owner; swap
+whitelisted. `verify` does not read the swap's token balances: an unfunded swap passes.
+
+### Fund the swap's inventory
+
+The scripts never mint. Tokens minted by a script never pass through the platform's issuance
+ledger, so supply reconciliation sees supply it did not issue and halts every series. After
+run C and `verify`, fund each series through the platform's `Operator` route
+`POST /admin/swap/fund-inventory?chain=<chain>`, which mints and records the issuance in one step:
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/admin/swap/fund-inventory?chain=bsc" \
+  -H "Authorization: Bearer $OPERATOR_TOKEN" \
+  -H "Idempotency-Key: $(uuidgen)" -H 'content-type: application/json' \
+  -d '{"contract":"<series token address>","amount":"1000"}'     # once per series: CAT, C, KO
+```
+
+`?chain=` is required (absent is a 400) and so is the `Idempotency-Key`. The swap is already
+whitelisted by run C, so the route can deliver to it. Never mint into the swap directly.
 
 After the real deploy, write the `@@` addresses to `docs/deploy/bsc-testnet-addresses.env`.

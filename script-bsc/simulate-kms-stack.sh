@@ -59,7 +59,7 @@ forge script $SOL --sig 'runC()' --sender "$KMS_DEPLOYER" --rpc-url "$RPC" --unl
 grep -o "swap deploy stopped midway - missing [^.]*" "$WORK/half.log" | head -1 | sed 's/^/==> runC refuses: /' |
   grep . || { tail -20 "$WORK/half.log"; die "runC: wrong failure on a half-deployed swap"; }
 [ "$(cast nonce "$KMS_WHITELIST_ADMIN" --rpc-url "$RPC")$(cast nonce "$KMS_SUBSCRIBER" --rpc-url "$RPC")" = 00 ] ||
-  die "runC whitelisted or minted into a half-deployed swap"
+  die "runC whitelisted a half-deployed swap, or the subscriber key sent a transaction"
 cast rpc evm_revert "$SNAP" --rpc-url "$RPC" >/dev/null
 
 run 'runC()' "$KMS_DEPLOYER"

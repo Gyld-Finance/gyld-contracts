@@ -77,6 +77,9 @@ jobs:
       - name: ERC-7201 storage layout unchanged
         run: python3 ci/check_storage_layout.py
 
+      - name: BSC stack script mints no swap inventory
+        run: python3 ci/check_bsc_stack_no_mint.py
+
   # Static analysis. Gated on a triaged baseline rather than on severity: the
   # ~48 production findings span Informational to Medium and none is a live
   # defect (docs/audit/known-issues.md triages each one), so a severity gate
