@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import {Script, console} from "forge-std/Script.sol";
+import {console} from "forge-std/Script.sol";
+import {LocalAnvilScript} from "./lib/LocalAnvilScript.sol";
 import {GyldTestUSD} from "../test/GyldTestUSD.sol";
 import {DeployGuards} from "./lib/DeployGuards.sol";
 
@@ -31,16 +32,17 @@ import {DeployGuards} from "./lib/DeployGuards.sol";
 ///
 /// ── Output ────────────────────────────────────────────────────────────────────
 ///   USDC_ADDRESS=<gUSD>   (the swap's cash-token env var keeps its historical name)
-contract DeployMockStablecoin is Script {
+contract DeployMockStablecoin is LocalAnvilScript {
+
     /// Bounds mirrored from GyldAtomicSwap.initialize's cash-decimals probe (GLD-713).
 
     /// Output — public so tests and follow-up scripts can read it.
     GyldTestUSD public stable;
 
-    function run() external {
+    function _run() internal override {
         // Guard BEFORE the broadcast: a dry run names the problem instead of the
         // transaction reverting mid-flight.
-        DeployGuards.requireProdSafe("deploying the Gyld Test USD (gUSD) mock stablecoin");
+        DeployGuards.requireProdSafe(chain, "deploying the Gyld Test USD (gUSD) mock stablecoin");
 
         uint256 decimals_ = _envOrUint("MOCK_STABLE_DECIMALS", 18);
         require(

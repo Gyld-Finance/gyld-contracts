@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.20;
 
-import {Script, console} from "forge-std/Script.sol";
+import {console} from "forge-std/Script.sol";
+import {LocalAnvilScript} from "./lib/LocalAnvilScript.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {GyldAtomicSwap} from "../GyldAtomicSwap.sol";
 import {IssuanceManager} from "../IssuanceManager.sol";
@@ -124,7 +125,9 @@ import {DeployGuards} from "./lib/DeployGuards.sol";
 /// ── Outputs (set as gateway env vars) ──────────────────────────────────────
 ///   EVM_ATOMIC_SWAP        — GyldAtomicSwap proxy (users approve/permit THIS; it holds
 ///                            the settlement inventory)
-contract DeployAtomicSettlement is Script {
+contract DeployAtomicSettlement is LocalAnvilScript {
+    using DeployGuards for DeployGuards.ChainContext;
+
     /// Resolved configuration, held in one memory struct so `run()` stays under the
     /// Yul 16-slot stack limit.
     struct Config {
@@ -145,7 +148,7 @@ contract DeployAtomicSettlement is Script {
     GyldAtomicSwap public swap;
     address public timelockAddress;
 
-    function run() external {
+    function _run() internal override {
         Config memory c = _config();
         timelockAddress = c.timelock;
 
@@ -197,28 +200,28 @@ contract DeployAtomicSettlement is Script {
         c.deployer = DeployGuards.broadcaster();
 
         c.usdc = DeployGuards.envAddressRequired("USDC_ADDRESS");
-        DeployGuards.requireProdContract(c.usdc, "USDC_ADDRESS");
+        chain.requireProdContract(c.usdc, "USDC_ADDRESS");
         c.issuanceManager = DeployGuards.envAddressRequired("EVM_ISSUANCE_MANAGER");
-        DeployGuards.requireProdContract(c.issuanceManager, "EVM_ISSUANCE_MANAGER");
+        chain.requireProdContract(c.issuanceManager, "EVM_ISSUANCE_MANAGER");
 
         // Required on production: an unset TIMELOCK_ADDRESS used to skip the handover
         // entirely and leave the deployer as the swap's permanent DEFAULT_ADMIN.
-        c.timelock = DeployGuards.envAddressProdRequired("TIMELOCK_ADDRESS", address(0));
+        c.timelock = chain.envAddressProdRequired("TIMELOCK_ADDRESS", address(0));
         if (c.timelock != address(0)) {
-            DeployGuards.requireProdContract(c.timelock, "TIMELOCK_ADDRESS");
+            chain.requireProdContract(c.timelock, "TIMELOCK_ADDRESS");
         }
 
-        c.opsMultisig = DeployGuards.envAddressProdRequired("OPS_MULTISIG", c.deployer);
-        c.treasurer = DeployGuards.envAddressProdRequired("TREASURER_ADDRESS", c.deployer);
-        c.quoteSigner = DeployGuards.envAddressProdRequired("QUOTE_SIGNER", c.deployer);
-        c.allowlistAdmin = DeployGuards.envAddressProdRequired("ALLOWLIST_ADMIN", c.deployer);
-        c.withdrawal = DeployGuards.envAddressProdRequired("WITHDRAWAL_WALLET", c.treasurer);
+        c.opsMultisig = chain.envAddressProdRequired("OPS_MULTISIG", c.deployer);
+        c.treasurer = chain.envAddressProdRequired("TREASURER_ADDRESS", c.deployer);
+        c.quoteSigner = chain.envAddressProdRequired("QUOTE_SIGNER", c.deployer);
+        c.allowlistAdmin = chain.envAddressProdRequired("ALLOWLIST_ADMIN", c.deployer);
+        c.withdrawal = chain.envAddressProdRequired("WITHDRAWAL_WALLET", c.treasurer);
 
-        DeployGuards.requireNotDeployer(c.opsMultisig, c.deployer, "OPS_MULTISIG");
-        DeployGuards.requireNotDeployer(c.treasurer, c.deployer, "TREASURER_ADDRESS");
-        DeployGuards.requireNotDeployer(c.quoteSigner, c.deployer, "QUOTE_SIGNER");
-        DeployGuards.requireNotDeployer(c.allowlistAdmin, c.deployer, "ALLOWLIST_ADMIN");
-        DeployGuards.requireNotDeployer(c.withdrawal, c.deployer, "WITHDRAWAL_WALLET");
+        chain.requireNotDeployer(c.opsMultisig, c.deployer, "OPS_MULTISIG");
+        chain.requireNotDeployer(c.treasurer, c.deployer, "TREASURER_ADDRESS");
+        chain.requireNotDeployer(c.quoteSigner, c.deployer, "QUOTE_SIGNER");
+        chain.requireNotDeployer(c.allowlistAdmin, c.deployer, "ALLOWLIST_ADMIN");
+        chain.requireNotDeployer(c.withdrawal, c.deployer, "WITHDRAWAL_WALLET");
 
         c.maxBps = uint16(_envOrUint("MAX_QUOTE_DEVIATION_BPS", 200));
         c.maxNavAge = uint32(_envOrUint("MAX_NAV_AGE_SECS", 86400));
@@ -279,7 +282,7 @@ contract DeployAtomicSettlement is Script {
     ///         whole point of the split; only the deployer's transient copy is dropped.
     function _handOverToTimelock(Config memory c) internal {
         if (c.timelock == address(0)) {
-            DeployGuards.requireProdSafe("skipping the swap DEFAULT_ADMIN handover (TIMELOCK_ADDRESS unset)");
+            chain.requireProdSafe("skipping the swap DEFAULT_ADMIN handover (TIMELOCK_ADDRESS unset)");
             console.log("!! TIMELOCK_ADDRESS unset - deployer keeps DEFAULT_ADMIN (dev only)");
             return;
         }
@@ -311,10 +314,10 @@ contract DeployAtomicSettlement is Script {
         DeployGuards.assertRoleHandover(
             address(swap), swap.DEFAULT_ADMIN_ROLE(), c.timelock, c.deployer, "GyldAtomicSwap DEFAULT_ADMIN_ROLE"
         );
-        DeployGuards.assertTimelockSane(payable(c.timelock), c.deployer);
+        chain.assertTimelockSane(payable(c.timelock), c.deployer);
 
         // The deployer keeps nothing at all on a production chain.
-        if (!DeployGuards.isDevChain()) {
+        if (!chain.isDevChain()) {
             require(!swap.hasRole(swap.ALLOWLIST_ADMIN_ROLE(), c.deployer), "DeployAtomicSettlement: deployer kept ALLOWLIST_ADMIN_ROLE");
             require(!swap.hasRole(swap.PAUSER_ROLE(), c.deployer), "DeployAtomicSettlement: deployer kept PAUSER_ROLE");
             require(!swap.hasRole(swap.TREASURER_ROLE(), c.deployer), "DeployAtomicSettlement: deployer kept TREASURER_ROLE");

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import {Script, console} from "forge-std/Script.sol";
+import {console} from "forge-std/Script.sol";
+import {LocalAnvilScript} from "./lib/LocalAnvilScript.sol";
 import {MockUSDC} from "../test/MockUSDC.sol";
 import {DeployGuards} from "./lib/DeployGuards.sol";
 
@@ -25,14 +26,15 @@ import {DeployGuards} from "./lib/DeployGuards.sol";
 /// Note this script is for LOCAL dev only even where it is permitted: on Sepolia, use real
 /// Circle USDC (`0x1c7D…7238`) — {MockUSDC} has no permit, so the `permitIn` settlement
 /// path cannot be exercised against it (see docs/atomic-settlement-testnet-runbook.md).
-contract DeployMockUSDC is Script {
+contract DeployMockUSDC is LocalAnvilScript {
+
     /// Output — public so tests and follow-up scripts can read it.
     MockUSDC public usdc;
 
-    function run() external {
+    function _run() internal override {
         // Guard BEFORE the broadcast: a dry run names the problem instead of the
         // transaction reverting mid-flight.
-        DeployGuards.requireProdSafe("deploying MockUSDC and minting to publicly-keyed Anvil accounts");
+        DeployGuards.requireProdSafe(chain, "deploying MockUSDC and minting to publicly-keyed Anvil accounts");
 
         address account0 = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266;
         address account1 = DeployGuards.ANVIL_ACCOUNT_1;

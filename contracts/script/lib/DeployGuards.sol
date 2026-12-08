@@ -24,8 +24,9 @@ interface ITimelockLike {
 ///  1. **Denylist chain guards.** Every "mainnet protection" check in the scripts was
 ///     `require(block.chainid != 1, ...)`. A production L2 (chain 8453), Arbitrum, Optimism, Polygon and
 ///     every future L2 sail straight through it. {isDevChain} inverts this into an
-///     ALLOWLIST: only Anvil (31337) and Sepolia (11155111) are development chains, and
-///     an unrecognised chain defaults to "production". A new chain now fails closed.
+///     ALLOWLIST: only Anvil (31337) and Sepolia (11155111) are development chains for
+///     ordinary deploys. Other chain IDs fail closed unless the script itself selects
+///     and verifies a loopback Anvil fork via {selectLocalAnvil}.
 ///
 ///  2. **Silent fallbacks.** Privileged addresses fell back to the deployer EOA and the
 ///     timelock handover was skipped with at most a `console.log` when its env var was
@@ -121,12 +122,69 @@ library DeployGuards {
 
     // ── Chain classification ──────────────────────────────────────────────────
 
-    /// @notice True ONLY for the two chains where deployer-held roles, zero delays and
-    ///         mock contracts are acceptable.
-    /// @dev    ALLOWLIST, deliberately. Anything not named here — including chains that
-    ///         do not exist yet — is treated as production and gets the strict path.
+    struct ChainContext {
+        // Zero is the default (no local override); Foundry fork IDs can start at zero.
+        uint256 localForkPlusOne;
+    }
+
+    /// @notice Select the broadcast target for the explicit local-only deploy entry point.
+    /// @dev Do not accept a second RPC URL or a caller-supplied flag as proof of locality.
+    ///      Foundry records broadcasts against the fork selected here, not a separate CLI URL.
+    function selectLocalAnvil(string memory rpcUrl) internal returns (ChainContext memory ctx) {
+        // Accept only literal HTTP loopback and a decimal port. No aliases, DNS,
+        // credentials, paths, queries, or fragments.
+        bytes memory url = bytes(rpcUrl);
+        bytes memory v4 = "http://127.0.0.1:";
+        bytes memory v6 = "http://[::1]:";
+        uint256 start;
+        if (_startsWith(url, v4)) start = v4.length;
+        else if (_startsWith(url, v6)) start = v6.length;
+        require(
+            start != 0 && url.length > start && url.length <= start + 5,
+            "DeployGuards: expected a loopback HTTP RPC URL with a port"
+        );
+        uint256 port;
+        for (uint256 i = start; i < url.length; ++i) {
+            uint8 digit = uint8(url[i]);
+            require(digit >= 48 && digit <= 57, "DeployGuards: invalid loopback RPC port");
+            port = port * 10 + digit - 48;
+        }
+        require(port > 0 && port <= 65535, "DeployGuards: invalid loopback RPC port");
+
+        // Refuse CLI/config/env-provided forks, even if their RPC reports Anvil.
+        try vm.activeFork() returns (uint256) {
+            revert("DeployGuards: omit --rpc-url and any preconfigured fork in local Anvil mode");
+        } catch {}
+
+        // createSelectFork accepts aliases. A foundry.toml key can be a URL-shaped
+        // string, so don't allow an alias to redirect this validated literal.
+        try vm.rpcUrl(rpcUrl) returns (string memory resolved) {
+            require(keccak256(bytes(resolved)) == keccak256(url), "DeployGuards: local RPC URL aliases are not allowed");
+        } catch {}
+
+        ctx.localForkPlusOne = vm.createSelectFork(rpcUrl) + 1;
+        require(_startsWith(vm.rpc("web3_clientVersion", "[]"), "anvil/"), "DeployGuards: loopback RPC is not Anvil");
+    }
+
+    function _startsWith(bytes memory value, bytes memory prefix) private pure returns (bool) {
+        if (value.length < prefix.length) return false;
+        for (uint256 i; i < prefix.length; ++i) {
+            if (value[i] != prefix[i]) return false;
+        }
+        return true;
+    }
+
+    function isLocalAnvil(ChainContext memory ctx) internal view returns (bool) {
+        return ctx.localForkPlusOne != 0 && vm.activeFork() == ctx.localForkPlusOne - 1;
+    }
+
+    /// @notice The unchanged chain-id allowlist for ordinary deploys.
     function isDevChain() internal view returns (bool) {
         return block.chainid == ANVIL_CHAIN_ID || block.chainid == SEPOLIA_CHAIN_ID;
+    }
+
+    function isDevChain(ChainContext memory ctx) internal view returns (bool) {
+        return isDevChain() || isLocalAnvil(ctx);
     }
 
     /// @notice The timelock floor {requireProdMinDelay} and {assertTimelockSane} enforce.
@@ -141,7 +199,11 @@ library DeployGuards {
     /// @notice Reverts unless the current chain is a development chain.
     /// @param  what human-readable description of the dev-only action being attempted.
     function requireProdSafe(string memory what) internal view {
-        if (isDevChain()) return;
+        requireProdSafe(ChainContext(0), what);
+    }
+
+    function requireProdSafe(ChainContext memory ctx, string memory what) internal view {
+        if (isDevChain(ctx)) return;
         revert(
             string.concat(
                 "DeployGuards: ",
@@ -173,7 +235,15 @@ library DeployGuards {
     /// @notice Reads `key` as an address, falling back to `devFallback` ONLY on a dev
     ///         chain. On any production chain an unset (or zero) value reverts.
     function envAddressProdRequired(string memory key, address devFallback) internal view returns (address) {
-        if (!isDevChain()) return envAddressRequired(key);
+        return envAddressProdRequired(ChainContext(0), key, devFallback);
+    }
+
+    function envAddressProdRequired(ChainContext memory ctx, string memory key, address devFallback)
+        internal
+        view
+        returns (address)
+    {
+        if (!isDevChain(ctx)) return envAddressRequired(key);
         try vm.envAddress(key) returns (address v) {
             return v == address(0) ? devFallback : v;
         } catch {
@@ -183,6 +253,14 @@ library DeployGuards {
 
     /// @notice uint equivalent of {envAddressProdRequired}. On production the var must be set.
     function envUintProdRequired(string memory key, uint256 devFallback) internal view returns (uint256) {
+        return envUintProdRequired(ChainContext(0), key, devFallback);
+    }
+
+    function envUintProdRequired(ChainContext memory ctx, string memory key, uint256 devFallback)
+        internal
+        view
+        returns (uint256)
+    {
         bool set;
         uint256 value;
         try vm.envUint(key) returns (uint256 v) {
@@ -190,14 +268,18 @@ library DeployGuards {
             set = true;
         } catch {}
         if (set) return value;
-        if (isDevChain()) return devFallback;
+        if (isDevChain(ctx)) return devFallback;
         revert(string.concat("DeployGuards: env var ", key, " is required on chainId ", vm.toString(block.chainid)));
     }
 
     /// @notice On production, a timelock delay below {minTimelockDelay} (48h; 5 min on BSC
     ///         testnet) is rejected before any gas is spent. `TIMELOCK_DELAY_SECONDS=0` on a production L2 is exactly how the incident happened.
     function requireProdMinDelay(uint256 delay) internal view {
-        if (isDevChain()) return;
+        requireProdMinDelay(ChainContext(0), delay);
+    }
+
+    function requireProdMinDelay(ChainContext memory ctx, uint256 delay) internal view {
+        if (isDevChain(ctx)) return;
         if (delay < minTimelockDelay()) {
             revert(
                 string.concat(
@@ -218,7 +300,14 @@ library DeployGuards {
     /// @dev    A privileged role pointed at the broadcaster is the exact shape of the
     ///         GYL-1135 incident: the handover reads as done but nothing actually moved.
     function requireNotDeployer(address who, address deployer, string memory key) internal view {
-        if (isDevChain()) return;
+        requireNotDeployer(ChainContext(0), who, deployer, key);
+    }
+
+    function requireNotDeployer(ChainContext memory ctx, address who, address deployer, string memory key)
+        internal
+        view
+    {
+        if (isDevChain(ctx)) return;
         if (who == deployer) {
             revert(
                 string.concat(
@@ -235,7 +324,14 @@ library DeployGuards {
 
     /// @notice On production, two roles that exist to split a quorum must be distinct.
     function requireDistinct(address a, address b, string memory keyA, string memory keyB) internal view {
-        if (isDevChain()) return;
+        requireDistinct(ChainContext(0), a, b, keyA, keyB);
+    }
+
+    function requireDistinct(ChainContext memory ctx, address a, address b, string memory keyA, string memory keyB)
+        internal
+        view
+    {
+        if (isDevChain(ctx)) return;
         if (a == b) {
             revert(
                 string.concat(
@@ -340,7 +436,11 @@ library DeployGuards {
     /// @notice On production, `target` must be a deployed contract — not an EOA.
     /// @dev    Catches a sanctions "oracle" or forwarder owner that is silently a wallet.
     function requireProdContract(address target, string memory label) internal view {
-        if (isDevChain()) return;
+        requireProdContract(ChainContext(0), target, label);
+    }
+
+    function requireProdContract(ChainContext memory ctx, address target, string memory label) internal view {
+        if (isDevChain(ctx)) return;
         if (target.code.length == 0) {
             revert(
                 string.concat(
@@ -372,11 +472,17 @@ library DeployGuards {
     ///         control and the dev-only chain guard on its deploy script — not a substitute.
     /// @param  devMockRuntimeCode `type(SomeMock).runtimeCode` of a mock that must never be
     ///         wired in on production.
-    function requireProdNotMock(address target, bytes memory devMockRuntimeCode, string memory label)
-        internal
-        view
-    {
-        if (isDevChain()) return;
+    function requireProdNotMock(address target, bytes memory devMockRuntimeCode, string memory label) internal view {
+        requireProdNotMock(ChainContext(0), target, devMockRuntimeCode, label);
+    }
+
+    function requireProdNotMock(
+        ChainContext memory ctx,
+        address target,
+        bytes memory devMockRuntimeCode,
+        string memory label
+    ) internal view {
+        if (isDevChain(ctx)) return;
         if (target.codehash == keccak256(devMockRuntimeCode)) {
             revert(
                 string.concat(
@@ -428,7 +534,17 @@ library DeployGuards {
         address knownClean,
         string memory label
     ) internal view {
-        if (isDevChain()) return;
+        requireSanctionsOracleAnswers(ChainContext(0), oracle, knownFlagged, knownClean, label);
+    }
+
+    function requireSanctionsOracleAnswers(
+        ChainContext memory ctx,
+        address oracle,
+        address knownFlagged,
+        address knownClean,
+        string memory label
+    ) internal view {
+        if (isDevChain(ctx)) return;
         if (!_screens(oracle, knownFlagged)) {
             revert(
                 string.concat(
@@ -526,7 +642,11 @@ library DeployGuards {
     ///         second half a handover can look perfect while the deployer remains the
     ///         sole proposer of a zero-delay timelock — i.e. still unilateral. No-op on dev.
     function assertTimelockSane(address payable tl, address deployer) internal view {
-        if (isDevChain()) return;
+        assertTimelockSane(ChainContext(0), tl, deployer);
+    }
+
+    function assertTimelockSane(ChainContext memory ctx, address payable tl, address deployer) internal view {
+        if (isDevChain(ctx)) return;
         ITimelockLike t = ITimelockLike(tl);
 
         uint256 delay = t.getMinDelay();

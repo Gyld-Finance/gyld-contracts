@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.20;
 
-import {Script, console} from "forge-std/Script.sol";
+import {console} from "forge-std/Script.sol";
+import {LocalAnvilScript} from "./lib/LocalAnvilScript.sol";
 import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 import {GyldBondToken} from "../GyldBondToken.sol";
@@ -102,7 +103,9 @@ import {DeployGuards} from "./lib/DeployGuards.sol";
 ///   TOKEN_CAT                — Caterpillar Inc 3.7% 2028 (CUSIP 14913UBF6)
 ///   TOKEN_C                  — Citigroup Inc 3.887% 2028 (CUSIP 172967LD1)
 ///   TOKEN_KO                 — Coca-Cola Co 2.25% 2032 (CUSIP 191216DP2)
-contract DeployDevNet is Script {
+contract DeployDevNet is LocalAnvilScript {
+    using DeployGuards for DeployGuards.ChainContext;
+
     /// Resolved deployment configuration. Held in one memory struct rather than a
     /// dozen locals so `run()` stays under the Yul 16-slot stack limit.
     struct Config {
@@ -138,7 +141,7 @@ contract DeployDevNet is Script {
         return bondTokens.length;
     }
 
-    function run() external {
+    function _run() internal override {
         Config memory cfg = _config();
         timelockDelay = cfg.delay;
 
@@ -171,13 +174,13 @@ contract DeployDevNet is Script {
     function _config() internal view returns (Config memory c) {
         c.deployer = DeployGuards.broadcaster();
 
-        c.governanceMultisig = DeployGuards.envAddressProdRequired("GOVERNANCE_MULTISIG", c.deployer);
-        c.opsMultisig = DeployGuards.envAddressProdRequired("OPS_MULTISIG", c.deployer);
-        c.subscriber = DeployGuards.envAddressProdRequired("SUBSCRIBER_ADDRESS", c.deployer);
-        c.redeemer = DeployGuards.envAddressProdRequired("REDEEMER_ADDRESS", c.deployer);
-        c.whitelistAdmin = DeployGuards.envAddressProdRequired("WHITELIST_ADMIN", c.deployer);
-        c.issuancePauser = DeployGuards.envAddressProdRequired("ISSUANCE_PAUSER", c.deployer);
-        c.navFeedOwner = DeployGuards.envAddressProdRequired("NAV_FEED_OWNER", c.deployer);
+        c.governanceMultisig = chain.envAddressProdRequired("GOVERNANCE_MULTISIG", c.deployer);
+        c.opsMultisig = chain.envAddressProdRequired("OPS_MULTISIG", c.deployer);
+        c.subscriber = chain.envAddressProdRequired("SUBSCRIBER_ADDRESS", c.deployer);
+        c.redeemer = chain.envAddressProdRequired("REDEEMER_ADDRESS", c.deployer);
+        c.whitelistAdmin = chain.envAddressProdRequired("WHITELIST_ADMIN", c.deployer);
+        c.issuancePauser = chain.envAddressProdRequired("ISSUANCE_PAUSER", c.deployer);
+        c.navFeedOwner = chain.envAddressProdRequired("NAV_FEED_OWNER", c.deployer);
 
         // audit FIND-003. The NAV feed's emergency path is a 2-of-2: navFeedOwner SIGNS,
         // the ops multisig (passed to deployToken as `operator`) CALLS. The feed's
@@ -185,49 +188,48 @@ contract DeployDevNet is Script {
         // BOTH of the above default to the deployer — deployToken would revert. Derive a
         // distinct dev NAV owner instead. Production is unaffected: envAddressProdRequired
         // ignores the fallback there and requireDistinct below is the real guard.
-        if (DeployGuards.isDevChain() && c.navFeedOwner == c.opsMultisig) {
+        if (chain.isDevChain() && c.navFeedOwner == c.opsMultisig) {
             c.navFeedOwner = vm.addr(uint256(keccak256("DeployDevNet:dev-nav-feed-owner")));
         }
 
         // On production none of these may be the broadcasting EOA — that is precisely
         // the shape of the GYL-1135 incident, where "handover complete" meant nothing moved.
-        DeployGuards.requireNotDeployer(c.governanceMultisig, c.deployer, "GOVERNANCE_MULTISIG");
-        DeployGuards.requireNotDeployer(c.opsMultisig, c.deployer, "OPS_MULTISIG");
-        DeployGuards.requireNotDeployer(c.subscriber, c.deployer, "SUBSCRIBER_ADDRESS");
-        DeployGuards.requireNotDeployer(c.redeemer, c.deployer, "REDEEMER_ADDRESS");
-        DeployGuards.requireNotDeployer(c.whitelistAdmin, c.deployer, "WHITELIST_ADMIN");
-        DeployGuards.requireNotDeployer(c.issuancePauser, c.deployer, "ISSUANCE_PAUSER");
-        DeployGuards.requireNotDeployer(c.navFeedOwner, c.deployer, "NAV_FEED_OWNER");
+        chain.requireNotDeployer(c.governanceMultisig, c.deployer, "GOVERNANCE_MULTISIG");
+        chain.requireNotDeployer(c.opsMultisig, c.deployer, "OPS_MULTISIG");
+        chain.requireNotDeployer(c.subscriber, c.deployer, "SUBSCRIBER_ADDRESS");
+        chain.requireNotDeployer(c.redeemer, c.deployer, "REDEEMER_ADDRESS");
+        chain.requireNotDeployer(c.whitelistAdmin, c.deployer, "WHITELIST_ADMIN");
+        chain.requireNotDeployer(c.issuancePauser, c.deployer, "ISSUANCE_PAUSER");
+        chain.requireNotDeployer(c.navFeedOwner, c.deployer, "NAV_FEED_OWNER");
 
         // Mint and burn are a deliberate two-key quorum; one address holding both
         // collapses it back into a single point of compromise.
-        DeployGuards.requireDistinct(c.subscriber, c.redeemer, "SUBSCRIBER_ADDRESS", "REDEEMER_ADDRESS");
+        chain.requireDistinct(c.subscriber, c.redeemer, "SUBSCRIBER_ADDRESS", "REDEEMER_ADDRESS");
 
         // audit FIND-001. ISSUANCE_PAUSER_ROLE exists to halt minting when the mint key is
         // compromised. One address holding both means the attacker holds the brake too, so
         // the pause is not a control — it is a formality.
-        DeployGuards.requireDistinct(c.subscriber, c.issuancePauser, "SUBSCRIBER_ADDRESS", "ISSUANCE_PAUSER");
+        chain.requireDistinct(c.subscriber, c.issuancePauser, "SUBSCRIBER_ADDRESS", "ISSUANCE_PAUSER");
 
         // Same reasoning for the NAV emergency quorum (audit FIND-003): the key that signs
         // a correction must not be the key that submits it.
-        DeployGuards.requireDistinct(c.opsMultisig, c.navFeedOwner, "OPS_MULTISIG", "NAV_FEED_OWNER");
+        chain.requireDistinct(c.opsMultisig, c.navFeedOwner, "OPS_MULTISIG", "NAV_FEED_OWNER");
 
-        // Delay: required on production and never below 48h. On Anvil it defaults to 0
-        // (instant schedule+execute for dev convenience); on any other dev chain, 48h.
-        c.delay = DeployGuards.envUintProdRequired(
-            "TIMELOCK_DELAY_SECONDS", block.chainid == DeployGuards.ANVIL_CHAIN_ID ? 0 : 48 hours
-        );
-        DeployGuards.requireProdMinDelay(c.delay);
+        // Keep ordinary defaults unchanged: zero on 31337, 48h on Sepolia,
+        // explicitly configured on production. Checked local Anvil defaults to zero.
+        uint256 defaultDelay = chain.isLocalAnvil() || block.chainid == DeployGuards.ANVIL_CHAIN_ID ? 0 : 48 hours;
+        c.delay = chain.envUintProdRequired("TIMELOCK_DELAY_SECONDS", defaultDelay);
+        chain.requireProdMinDelay(c.delay);
 
         // Sanctions oracle: required (and must be a real contract) on production;
         // may be omitted on a dev chain, where a MockSanctionsList is deployed instead.
-        c.sanctionsList = DeployGuards.envAddressProdRequired("SANCTIONS_LIST", address(0));
+        c.sanctionsList = chain.envAddressProdRequired("SANCTIONS_LIST", address(0));
         if (c.sanctionsList != address(0)) {
-            DeployGuards.requireProdContract(c.sanctionsList, "SANCTIONS_LIST");
+            chain.requireProdContract(c.sanctionsList, "SANCTIONS_LIST");
             // `code.length != 0` cannot tell a real oracle from a mock, and a mock the
             // scripts deployed earlier (on a chain where they used to be ungated) would
             // otherwise sail through as SANCTIONS_LIST. Refuse this repo's mock by bytecode.
-            DeployGuards.requireProdNotMock(
+            chain.requireProdNotMock(
                 c.sanctionsList, type(MockSanctionsList).runtimeCode, "SANCTIONS_LIST"
             );
 
@@ -243,8 +245,8 @@ contract DeployDevNet is Script {
             // Also bounds the gas each answer costs, so an oracle with no margin left is
             // refused here rather than on a holder's transfer. See SCREENING_GAS_BUDGET.
             c.sanctionsProbeFlagged =
-                DeployGuards.envAddressProdRequired("SANCTIONS_PROBE_FLAGGED", address(0));
-            DeployGuards.requireSanctionsOracleAnswers(
+                chain.envAddressProdRequired("SANCTIONS_PROBE_FLAGGED", address(0));
+            chain.requireSanctionsOracleAnswers(
                 c.sanctionsList,
                 c.sanctionsProbeFlagged,
                 c.deployer, // known-clean: the broadcaster is on no sanctions list
@@ -310,7 +312,7 @@ contract DeployDevNet is Script {
             // Wiring a writable mock as the compliance oracle would silently defeat the
             // whole sanctions model, so it is allowed on dev chains ONLY. This replaces
             // the old `block.chainid != 1` check, which every L2 walked straight past.
-            DeployGuards.requireProdSafe("deploying a MockSanctionsList as the compliance oracle");
+            chain.requireProdSafe("deploying a MockSanctionsList as the compliance oracle");
             // The mock's list is writable by its OWNER only, and the owner is passed
             // explicitly: deployed through the CREATE2 proxy, `msg.sender` inside the
             // constructor is 0x4e59…4956C, so an `owner = msg.sender` mock would be owned
@@ -376,7 +378,7 @@ contract DeployDevNet is Script {
         // the redemption e2e test has an investor/beneficiary. Whitelisting a publicly
         // known key as an AP on a production chain would let anyone receive minted bond
         // tokens, so it is dev-only. In prod all investors are whitelisted during KYC.
-        if (DeployGuards.isDevChain()) {
+        if (chain.isDevChain()) {
             issuanceMgr.addToWhitelist(DeployGuards.ANVIL_ACCOUNT_1);
         }
     }
@@ -427,7 +429,7 @@ contract DeployDevNet is Script {
         );
 
         // 2. The timelock is a real gate: >= 48h and the deployer proposes nothing.
-        DeployGuards.assertTimelockSane(payable(address(timelock)), c.deployer);
+        chain.assertTimelockSane(payable(address(timelock)), c.deployer);
 
         // 3. The deployer holds NO operational role on the IssuanceManager either.
         _assertDeployerHoldsNothing(c.deployer);
@@ -454,12 +456,12 @@ contract DeployDevNet is Script {
 
         // 6. The compliance oracle must be a real contract on production — never a mock,
         //    never an EOA, never an empty address that silently screens nothing.
-        DeployGuards.requireProdContract(sanctionsOracle, "sanctions oracle");
-        DeployGuards.requireProdNotMock(sanctionsOracle, type(MockSanctionsList).runtimeCode, "sanctions oracle");
+        chain.requireProdContract(sanctionsOracle, "sanctions oracle");
+        chain.requireProdNotMock(sanctionsOracle, type(MockSanctionsList).runtimeCode, "sanctions oracle");
         require(factory.sanctionsList() == sanctionsOracle, "DeployDevNet: factory sanctions oracle mismatch");
 
         // 7. The publicly-known Anvil key is not an AP on a production chain.
-        if (!DeployGuards.isDevChain()) {
+        if (!chain.isDevChain()) {
             require(
                 !issuanceMgr.whitelisted(DeployGuards.ANVIL_ACCOUNT_1),
                 "DeployDevNet: Anvil account[1] must not be whitelisted on a production chain"
@@ -478,7 +480,7 @@ contract DeployDevNet is Script {
         // The remaining operational roles legitimately fall back to the deployer on a dev
         // chain (that is the whole point of the zero-config Anvil flow); on production
         // they each have a dedicated holder, so the deployer must end up with nothing.
-        if (!DeployGuards.isDevChain()) {
+        if (!chain.isDevChain()) {
             require(!im.hasRole(im.WHITELIST_ADMIN_ROLE(), deployer), "DeployDevNet: deployer kept WHITELIST_ADMIN_ROLE");
             require(!im.hasRole(im.SUBSCRIBER_ROLE(), deployer), "DeployDevNet: deployer kept SUBSCRIBER_ROLE");
             require(!im.hasRole(im.REDEEMER_ROLE(), deployer), "DeployDevNet: deployer kept REDEEMER_ROLE");
