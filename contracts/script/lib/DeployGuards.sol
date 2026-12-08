@@ -131,17 +131,22 @@ library DeployGuards {
     /// @dev Do not accept a second RPC URL or a caller-supplied flag as proof of locality.
     ///      Foundry records broadcasts against the fork selected here, not a separate CLI URL.
     function selectLocalAnvil(string memory rpcUrl) internal returns (ChainContext memory ctx) {
-        // Accept only literal HTTP loopback and a decimal port. No aliases, DNS,
-        // credentials, paths, queries, or fragments.
+        // Foundry 1.5.1 uses the direct, non-redirecting native WebSocket transport
+        // for both fork reads and broadcasts. Its HTTP transport does not provide
+        // that guarantee. Re-review the transport before upgrading the local mode.
+        require(vm.foundryVersionCmp("1.5.1") == 0, "DeployGuards: local Anvil requires Foundry v1.5.1");
+
+        // Accept only literal plaintext WebSocket loopback and a decimal port.
+        // No aliases, DNS, credentials, paths, queries, or fragments.
         bytes memory url = bytes(rpcUrl);
-        bytes memory v4 = "http://127.0.0.1:";
-        bytes memory v6 = "http://[::1]:";
+        bytes memory v4 = "ws://127.0.0.1:";
+        bytes memory v6 = "ws://[::1]:";
         uint256 start;
         if (_startsWith(url, v4)) start = v4.length;
         else if (_startsWith(url, v6)) start = v6.length;
         require(
             start != 0 && url.length > start && url.length <= start + 5,
-            "DeployGuards: expected a loopback HTTP RPC URL with a port"
+            "DeployGuards: expected a loopback WebSocket RPC URL with a port"
         );
         uint256 port;
         for (uint256 i = start; i < url.length; ++i) {
@@ -150,6 +155,8 @@ library DeployGuards {
             port = port * 10 + digit - 48;
         }
         require(port > 0 && port <= 65535, "DeployGuards: invalid loopback RPC port");
+
+        _requireNoProxy();
 
         // Refuse CLI/config/env-provided forks, even if their RPC reports Anvil.
         try vm.activeFork() returns (uint256) {
@@ -164,6 +171,17 @@ library DeployGuards {
 
         ctx.localForkPlusOne = vm.createSelectFork(rpcUrl) + 1;
         require(_startsWith(vm.rpc("web3_clientVersion", "[]"), "anvil/"), "DeployGuards: loopback RPC is not Anvil");
+    }
+
+    function _requireNoProxy() private view {
+        // WebSocket dials directly, but refuse an explicitly configured proxy rather
+        // than silently running local mode in a proxied environment.
+        string[8] memory keys = [
+            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "WS_PROXY", "ws_proxy"
+        ];
+        for (uint256 i; i < keys.length; ++i) {
+            require(bytes(vm.envOr(keys[i], string(""))).length == 0, "DeployGuards: unset proxies for local Anvil");
+        }
     }
 
     function _startsWith(bytes memory value, bytes memory prefix) private pure returns (bool) {

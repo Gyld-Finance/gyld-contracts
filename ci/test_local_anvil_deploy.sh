@@ -9,13 +9,15 @@ exec_clean() { env -i HOME="$HOME" PATH="$PATH" "$@"; }
 
 check_chain() (
     set -euo pipefail
-    local chain=$1 work pid='' rpc sender dir factory timelock manager usdc gusd swap isin label token hash address
+    local chain=$1 work pid='' fixture_pid='' child='' rpc sender dir factory timelock manager usdc gusd swap isin label token hash address
     work=$(mktemp -d)
     trap '
-        if [[ -n $pid ]]; then
-            kill "$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-        fi
+        for child in "$fixture_pid" "$pid"; do
+            if [[ -n $child ]]; then
+                kill "$child" 2>/dev/null || true
+                wait "$child" 2>/dev/null || true
+            fi
+        done
         rm -rf "$work"
     ' EXIT
     env -i HOME="$HOME" PATH="$PATH" anvil --host 127.0.0.1 --port 0 --chain-id "$chain" --config-out "$work/anvil.json" \
@@ -25,8 +27,8 @@ check_chain() (
         grep -qs '^Listening on 127\.0\.0\.1:' "$work/anvil.log" && break
         sleep 0.1
     done
-    rpc="http://$(awk '/^Listening on 127\.0\.0\.1:/ { print $3; exit }' "$work/anvil.log")"
-    [[ $rpc =~ ^http://127\.0\.0\.1:[0-9]+$ ]]
+    rpc="ws://$(awk '/^Listening on 127\.0\.0\.1:/ { print $3; exit }' "$work/anvil.log")"
+    [[ $rpc =~ ^ws://127\.0\.0\.1:[0-9]+$ ]]
     [[ $(exec_clean cast chain-id --rpc-url "$rpc") == "$chain" ]]
     sender=$(jq -er '.available_accounts[0]' "$work/anvil.json")
     hash=$(exec_clean cast block 0 --json --rpc-url "$rpc" | jq -er '.hash')
@@ -34,7 +36,7 @@ check_chain() (
 
     run_forge() {
         exec_clean FOUNDRY_BROADCAST="$work/broadcast" FOUNDRY_CONFIG="${test_config:-foundry.toml}" \
-            forge script "$@" --skip test
+            ${test_proxy:+"$test_proxy"} forge script "$@" --skip test
     }
     local_deploy() {
         local script=$1; shift
@@ -58,8 +60,10 @@ check_chain() (
         # an allowed loopback literal, even though this RPC really says "anvil/…".
         local nonloopback="${rpc/127.0.0.1/0.0.0.0}"
         [[ $(exec_clean cast client --rpc-url "$nonloopback") == anvil/* ]]
-        expect_revert 'expected a loopback HTTP RPC URL' "$dir/DeployMockUSDC.s.sol" \
+        expect_revert 'expected a loopback WebSocket RPC URL' "$dir/DeployMockUSDC.s.sol" \
             --sig 'runLocalAnvil(string)' "$nonloopback"
+        expect_revert 'expected a loopback WebSocket RPC URL' "$dir/DeployMockUSDC.s.sol" \
+            --sig 'runLocalAnvil(string)' "${rpc/ws:/http:}"
         expect_revert 'omit --rpc-url' "$dir/DeployMockUSDC.s.sol" \
             --rpc-url "$rpc" --sig 'runLocalAnvil(string)' "$rpc"
         awk -v url="$rpc" -v target="$nonloopback" '
@@ -71,6 +75,31 @@ check_chain() (
             "$dir/DeployMockUSDC.s.sol" --rpc-url "$rpc"
         expect_revert 'GOVERNANCE_MULTISIG is required on chainId 97' \
             "$dir/DeployDevNet.s.sol" --rpc-url "$rpc"
+
+        local redirect_port destination_port proxy_key nonce_before
+        nonce_before=$(exec_clean cast nonce "$sender" --rpc-url "$rpc")
+        env -i HOME="$HOME" PATH="$PATH" python3 ci/local_anvil_transport_fixture.py >"$work/transport.log" 2>&1 &
+        fixture_pid=$!
+        for _ in {1..100}; do
+            grep -qs '^ports ' "$work/transport.log" && break
+            sleep 0.1
+        done
+        read -r _ redirect_port destination_port <"$work/transport.log"
+        [[ $redirect_port =~ ^[0-9]+$ && $destination_port =~ ^[0-9]+$ ]]
+        local -a broadcast_mock=("$dir/DeployMockUSDC.s.sol" --sender "$sender" --unlocked --broadcast
+                                 --sig 'runLocalAnvil(string)')
+        expect_revert '307 Temporary Redirect' "${broadcast_mock[@]}" "ws://127.0.0.1:$redirect_port"
+        grep -Fq 'redirect sent (upgrade=websocket)' "$work/transport.log"
+        for proxy_key in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy ALL_PROXY all_proxy WS_PROXY ws_proxy; do
+            test_proxy="$proxy_key=http://127.0.0.1:$destination_port" \
+                expect_revert 'unset proxies for local Anvil' "${broadcast_mock[@]}" "$rpc"
+        done
+        if grep -Fq 'destination contacted' "$work/transport.log"; then
+            echo 'FAIL: redirect destination or proxy was contacted' >&2
+            exit 1
+        fi
+        [[ $(exec_clean cast nonce "$sender" --rpc-url "$rpc") == "$nonce_before" ]]
+        echo 'PASS: redirected handshake and configured proxies rejected; no diverted requests or broadcasts'
     else
         # Simulate ordinary Sepolia behavior offline, with no local opt-in and no broadcast.
         run_forge "$dir/DeployDevNet.s.sol" --rpc-url "$rpc" --sender "$sender" >"$work/sepolia-default.log" 2>&1 \

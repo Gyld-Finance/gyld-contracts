@@ -6,13 +6,19 @@ startup chain ID, including 97 and 11155111. DevNet defaults to zero timelock de
 when `TIMELOCK_DELAY_SECONDS` is unset, so it can complete the factory handover
 and deploy the demo bond series in one run.
 
-Pass the literal Anvil RPC URL to the selector, **not** `--rpc-url`. Unset any
-preconfigured fork, signer or environment settings for real networks first. The
-URL must be `http://127.0.0.1:<port>` or `http://[::1]:<port>`; use the direct
-listener of a disposable Anvil that you started, not a proxy or tunnel. The
-script rejects an already active fork, selects this URL as the broadcast target,
-and checks that its `web3_clientVersion` starts with `anvil/`. A client version
-string is not proof of locality on its own.
+Use the repository-pinned **Foundry v1.5.1**. Pass the literal Anvil WebSocket
+URL to the selector, **not** `--rpc-url`. Anvil serves WebSocket RPC on the same
+port as HTTP. Use `ws://127.0.0.1:<port>` or `ws://[::1]:<port>` for a disposable
+Anvil you started. Unset preconfigured forks, real-network signer settings, and
+proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `WS_PROXY` and their
+lowercase forms); local mode rejects configured proxies even with `NO_PROXY`.
+
+The script rejects HTTP URLs, already active forks and redirecting RPC aliases.
+Foundry v1.5.1 uses a direct TCP WebSocket connection for both fork reads and
+transaction sends; a redirect during the WebSocket handshake is an error.
+The script selects that WebSocket endpoint and checks `web3_clientVersion` for
+`anvil/`. This confines the RPC connections to the listener you supply; it does
+not attest to what that listener itself does. Do not point it at a tunnel or relay.
 
 For example, with `RPC` set to that loopback URL and `SENDER` set to an account
 unlocked by that Anvil instance:
@@ -34,6 +40,9 @@ ordinary Sepolia keeps its existing development allowlist behavior and 48-hour
 DevNet default. No real-network allowlist entries have been added.
 
 Run `./ci/test_local_anvil_deploy.sh` from a clean checkout on Linux (requires
-Foundry and `jq`). It runs four broadcasts on each of two fresh loopback Anvils,
-checks the deployed delay and all three `tokenByIsin` results without switching
-chain IDs, and tests the ordinary and rejected paths without remote RPCs.
+Foundry v1.5.1, Python 3 and `jq`). It runs four broadcasts on each of two fresh
+loopback Anvils, checks the deployed delay and all three `tokenByIsin` results
+without switching chain IDs, and checks ordinary guards without remote RPCs.
+The transport negatives attempt broadcast with a redirecting handshake and with
+proxy settings, and check that the diversion listener gets no requests and the
+Anvil sender nonce does not change.
