@@ -275,6 +275,20 @@ independently by `ci/check_storage_layout.py`.
   they guard.
 - `naming-convention`: `_rid` in `KaleidoscopeNAVFeed`.
 
+### `ChainlinkNAVGuard` — `timestamp` ×3, `unused-return` ×2, `pragma` — **Accepted**
+
+- `timestamp` (`activate`, `sync`, `_readCandidate`): the guard's job is to compare
+  `block.timestamp` with the source round's `updatedAt` (age limit, no future-dated round)
+  and with its own last acceptance (one-hour minimum between advances). Block-time
+  granularity is irrelevant against hour-scale bounds, and a validator can only shift
+  `block.timestamp` by seconds.
+- `unused-return` (`_readCandidate`, `_readIncumbent`): the `startedAt` and
+  `answeredInRound` slots of the incumbent's tuple are not needed, and the source's
+  `startedAt` is not consumed. The guard never relays them: it republishes
+  `updatedAt` for both and `roundId` for `answeredInRound`. The source's own
+  `answeredInRound` IS checked (`answeredInRound >= roundId`).
+- `pragma`: same as above, `=0.8.28`.
+
 ---
 
 ## The `--filter-paths` trap
