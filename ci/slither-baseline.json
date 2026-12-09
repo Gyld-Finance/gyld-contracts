@@ -168,7 +168,7 @@
     },
     {
       "check": "pragma",
-      "file": "contracts/GyldAtomicSwap.sol",
+      "file": "contracts/ChainlinkNAVGuard.sol",
       "element": "=0.8.28"
     },
     {
@@ -190,6 +190,21 @@
       "check": "shadowing-local",
       "file": "contracts/GyldBondToken.sol",
       "element": "name"
+    },
+    {
+      "check": "timestamp",
+      "file": "contracts/ChainlinkNAVGuard.sol",
+      "element": "_readCandidate"
+    },
+    {
+      "check": "timestamp",
+      "file": "contracts/ChainlinkNAVGuard.sol",
+      "element": "activate"
+    },
+    {
+      "check": "timestamp",
+      "file": "contracts/ChainlinkNAVGuard.sol",
+      "element": "sync"
     },
     {
       "check": "timestamp",
@@ -255,6 +270,16 @@
       "check": "timestamp",
       "file": "contracts/TokenFactory.sol",
       "element": "deployToken"
+    },
+    {
+      "check": "unused-return",
+      "file": "contracts/ChainlinkNAVGuard.sol",
+      "element": "_readCandidate"
+    },
+    {
+      "check": "unused-return",
+      "file": "contracts/ChainlinkNAVGuard.sol",
+      "element": "_readIncumbent"
     },
     {
       "check": "unused-return",
