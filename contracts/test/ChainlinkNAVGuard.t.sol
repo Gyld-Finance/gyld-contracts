@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.20;
 
-import {Test} from "forge-std/Test.sol";
+import {Test, console} from "forge-std/Test.sol";
 import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
 import {ChainlinkNAVGuard} from "../ChainlinkNAVGuard.sol";
 import {KaleidoscopeNAVFeed} from "../KaleidoscopeNAVFeed.sol";
@@ -737,6 +737,31 @@ contract ChainlinkNAVGuardTest is Test {
         assertEq(answer, 102_000_000);
         assertEq(updatedAt, vm.getBlockTimestamp() - 10 days);
         assertEq(forwarder.latestAnswer(), 102_000_000);
+    }
+
+    function _logForwarder(string memory label) internal view {
+        (uint80 id, int256 answer,, uint256 updatedAt,) = forwarder.latestRoundData();
+        console.log(label);
+        console.log("  forwarder.latestRoundData roundId=%s answer=%s updatedAt=%s", id, uint256(answer), updatedAt);
+        console.log("  forwarder.latestAnswer    answer=%s", uint256(forwarder.latestAnswer()));
+        console.log("  raw source                roundId=%s answer=%s", source.round(), uint256(source.price()));
+    }
+
+    function test_ac3_narrative_pauseHoldsAcceptedRoundThroughForwarder() public {
+        _cutover();
+        _logForwarder("1. after timelocked cutover (pointer = guard)");
+        skip(2 hours);
+        vm.prank(guardian);
+        guard.pause();
+        _post(105_000_000);
+        vm.expectRevert(ChainlinkNAVGuard.IsPaused.selector);
+        guard.sync();
+        _logForwarder("2. paused, new raw round 105000000 posted: accepted round held");
+        vm.prank(address(timelock));
+        guard.resume();
+        guard.sync();
+        _logForwarder("3. resumed by timelock, valid sync: accepted round advanced");
+        assertEq(forwarder.latestAnswer(), 105_000_000);
     }
 
     // ── composed cutover through the timelock ─────────────────────────────────
