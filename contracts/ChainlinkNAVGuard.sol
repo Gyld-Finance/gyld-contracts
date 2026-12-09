@@ -249,7 +249,8 @@ contract ChainlinkNAVGuard is IUpstreamOracle {
         } catch {
             revert InvalidIncumbent();
         }
-        try feed.latestRoundData() returns (uint80, int256 a, uint256, uint256 u, uint80) {
+        try feed.latestRoundData() returns (uint80 r, int256 a, uint256, uint256 u, uint80 air) {
+            if (r == 0 || air < r) revert InvalidIncumbent();
             (answer, updatedAt) = (a, u);
         } catch {
             revert InvalidIncumbent();

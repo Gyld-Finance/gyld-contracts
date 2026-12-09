@@ -288,6 +288,47 @@ contract ChainlinkNAVGuardTest is Test {
         guard.activate(address(empty));
     }
 
+    function _guardOverMockIncumbent(uint80 round, uint80 answeredIn) internal returns (ChainlinkNAVGuard g) {
+        MockChainlinkSource mock = new MockChainlinkSource();
+        mock.setRaw(round, 100_000_000, vm.getBlockTimestamp(), answeredIn);
+        NAVFeedForwarder fwd = new NAVFeedForwarder(address(mock), address(timelock));
+        g = new ChainlinkNAVGuard(
+            address(source), address(fwd), address(timelock), guardian, MAX_AGE, "BOND / USD NAV (SmartData)"
+        );
+        vm.prank(address(timelock));
+        g.activate(address(mock));
+    }
+
+    function test_activate_incumbentWithAnsweredInRoundBehindRoundReverts() public {
+        MockChainlinkSource mock = new MockChainlinkSource();
+        mock.setRaw(5, 100_000_000, vm.getBlockTimestamp(), 4);
+        NAVFeedForwarder fwd = new NAVFeedForwarder(address(mock), address(timelock));
+        ChainlinkNAVGuard g = new ChainlinkNAVGuard(
+            address(source), address(fwd), address(timelock), guardian, MAX_AGE, "BOND / USD NAV (SmartData)"
+        );
+        vm.prank(address(timelock));
+        vm.expectRevert(ChainlinkNAVGuard.InvalidIncumbent.selector);
+        g.activate(address(mock));
+        assertFalse(g.activated());
+    }
+
+    function test_activate_incumbentWithRoundZeroReverts() public {
+        MockChainlinkSource mock = new MockChainlinkSource();
+        mock.setRaw(0, 100_000_000, vm.getBlockTimestamp(), 0);
+        NAVFeedForwarder fwd = new NAVFeedForwarder(address(mock), address(timelock));
+        ChainlinkNAVGuard g = new ChainlinkNAVGuard(
+            address(source), address(fwd), address(timelock), guardian, MAX_AGE, "BOND / USD NAV (SmartData)"
+        );
+        vm.prank(address(timelock));
+        vm.expectRevert(ChainlinkNAVGuard.InvalidIncumbent.selector);
+        g.activate(address(mock));
+    }
+
+    function test_activate_incumbentWithCompleteRoundSucceeds() public {
+        ChainlinkNAVGuard g = _guardOverMockIncumbent(5, 5);
+        assertTrue(g.activated());
+    }
+
     function test_activate_firstCandidateAtPlus10PercentSucceeds() public {
         source.post(110_000_000, vm.getBlockTimestamp());
         _activateDirect();
