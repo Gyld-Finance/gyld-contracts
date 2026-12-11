@@ -74,9 +74,10 @@ contract DeployAtomicSettlementE2E is Script {
     function run() external {
         require(block.chainid == 31337, "DeployAtomicSettlementE2E: Anvil (chainId 31337) only");
 
-        address deployer = msg.sender; // broadcaster = every admin role + quote signer + treasurer
-
         vm.startBroadcast();
+        // Use the active broadcaster for roles, not the caller of run(): Forge
+        // rejects reading msg.sender in a script that also broadcasts as acct[6].
+        (, address deployer,) = vm.readCallers();
 
         // ── 1. Minimal base stack ────────────────────────────────────────────
         MockSanctionsList sanctions = new MockSanctionsList(deployer);
